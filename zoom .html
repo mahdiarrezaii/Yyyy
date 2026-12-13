@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>چت سریع آنلاین</title>
+<style>
+  * { box-sizing: border-box; font-family: Tahoma, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: flex; justify-content: center; align-items: center; background: linear-gradient(135deg, #667eea, #764ba2); }
+  .screen { background: #fff; border-radius: 16px; padding: 24px; width: min(340px, 94vw); box-shadow: 0 10px 30px rgba(0,0,0,.3); }
+  .hidden { display: none !important; }
+  h2 { text-align: center; margin-top: 0; color: #333; }
+  input { width: 100%; padding: 12px; margin: 8px 0; border: 1px solid #ccc; border-radius: 8px; font-size: 14px; }
+  button { padding: 12px; margin-top: 8px; background: #667eea; color: #fff; border: none; border-radius: 8px; font-size: 15px; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: wait; }
+  #error { color: #c0392b; font-size: 13px; text-align: center; margin-top: 8px; min-height: 18px; }
+  #chatScreen { display: flex; flex-direction: column; width: 100%; max-width: 480px; height: 100vh; min-height: 420px; background: #fff; }
+  #header { background: #667eea; color: #fff; padding: 14px 18px; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }
+  #logout { background: rgba(255,255,255,.25); width: auto; padding: 6px 12px; margin: 0; font-size: 13px; }
+  #connection { padding: 6px 12px; font-size: 12px; background: #f5f6fa; color: #555; }
+  #onlineUsers { padding: 8px 12px; background: #eef1ff; color: #333; font-size: 12px; border-bottom: 1px solid #e5e7eb; min-height: 32px; }
+  #messages { flex: 1; overflow-y: auto; padding: 16px; background: #f5f6fa; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 12px; font-size: 14px; overflow-wrap: anywhere; }
+  .mine { align-self: flex-start; background: #667eea; color: #fff; border-bottom-right-radius: 4px; }
+  .theirs { align-self: flex-end; background: #e4e6eb; color: #333; border-bottom-left-radius: 4px; }
+  .sender-name { font-size: 11px; opacity: .7; margin-bottom: 3px; }
+  #inputArea { display: flex; padding: 12px; gap: 8px; border-top: 1px solid #eee; background: #fff; }
+  #msgInput { flex: 1; min-width: 0; margin: 0; }
+  #sendBtn { width: auto; padding: 12px 20px; margin: 0; }
+  #sendError { color: #c0392b; font-size: 12px; padding: 0 12px 8px; min-height: 16px; }
+</style>
+</head>
+<body>
+<div id="loginScreen" class="screen">
+  <h2>🔐 ورود به چت</h2>
+  <input id="nameInput" placeholder="نام شما" maxlength="30">
+  <input id="passInput" type="password" placeholder="رمز ورود مشترک">
+  <button id="loginBtn" style="width:100%" onclick="login()">ورود</button>
+  <div id="error" role="alert"></div>
+</div>
+
+<div id="chatScreen" class="hidden">
+  <div id="header">
+    <span>💬 چت خصوصی</span>
+    <button id="logout" onclick="logout()">خروج</button>
+  </div>
+  <div id="connection">در حال اتصال...</div>
+  <div id="onlineUsers">آنلاین‌ها: در حال دریافت وضعیت...</div>
+  <div id="messages" aria-live="polite"></div>
+  <div id="inputArea">
+    <input id="msgInput" placeholder="پیام خود را بنویسید..." maxlength="2000" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg();}">
+    <button id="sendBtn" onclick="sendMsg()">ارسال</button>
+  </div>
+  <div id="sendError" role="alert"></div>
+</div>
+
+<script>
+  "use strict";
+
+  // ⚠️ آدرس سرور چت شما در کلادفلر
+  const SERVER_URL = "https://chat.mahdiar-rezaii1392.workers.dev";
+  const CHAT_PASSWORD = "266985";
+  const ROOM_ID = "chat-private-1";
+
+  let myName = "", mySessionId = "", ws = null;
+  let reconnectTimer = null, presenceTimer = null;
+  const onlineUsers = new Set();
+
+  const loginScreen = document.getElementById("loginScreen");
+  const chatScreen = document.getElementById("chatScreen");
+  const messagesEl = document.getElementById("messages");
+  const errorEl = document.getElementById("error");
+  const connectionEl = document.getElementById("connection");
+  const sendErrorEl = document.getElementById("sendError");
+  const msgInput = document.getElementById("msgInput");
+  const sendBtn = document.getElementById("sendBtn");
+  const onlineUsersEl = document.getElementById("onlineUsers");
+  const nameInput = document.getElementById("nameInput");
+  const passInput = document.getElementById("passInput");
+
+  function makeId() { return crypto.randomUUID ? crypto.randomUUID() : "id-" + Date.now(); }
+  function safeJson(str) { try { return JSON.parse(str); } catch (e) { return null; } }
+
+  function send(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
+  function renderOnlineUsers() {
+    const names = Array.from(onlineUsers).sort((a,b) => a.localeCompare(b, "fa"));
+    onlineUsersEl.textContent = names.length 
+      ? "🟢 آنلاین‌ها (" + names.length + "): " + names.join("، ")
+      : "🟢 آنلاین‌ها (1): " + myName + " (شما)";
+  }
+
+  function sendPresence() {
+    if (myName) send({ type: "presence", from: myName, sid: mySessionId });
+  }
+
+  function startPresence() {
+    sendPresence();
+    if (presenceTimer) clearInterval(presenceTimer);
+    presenceTimer = setInterval(sendPresence, 5000);
+  }
+
+  function stopPresence() {
+    if (presenceTimer) clearInterval(presenceTimer);
+    presenceTimer = null;
+  }
+
+  function handleIncoming(msg) {
+    if (!msg || msg.sid === mySessionId) return;
+
+    if (msg.type === "presence") {
+      if (msg.from) onlineUsers.add(msg.from);
+      renderOnlineUsers();
+      return;
+    }
+
+    if (msg.type === "message") {
+      const div = document.createElement("div");
+      div.className = "msg theirs";
+      
+      const nameEl = document.createElement("div");
+      nameEl.className = "sender-name";
+      nameEl.textContent = msg.from;
+      
+      const textEl = document.createElement("div");
+      textEl.textContent = msg.text;
+      
+      div.append(nameEl, textEl);
+      messagesEl.appendChild(div);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      return;
+    }
+  }
+
+  function connect() {
+    if (ws) { try { ws.close(); } catch(e) {} }
+    const url = SERVER_URL + "?room=" + encodeURIComponent(ROOM_ID);
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      connectionEl.textContent = "🟢 متصل به سرور";
+      startPresence();
+    };
+
+    ws.onmessage = (ev) => {
+      const msg = safeJson(ev.data);
+      if (msg) handleIncoming(msg);
+    };
+
+    ws.onclose = () => {
+      connectionEl.textContent = "🟠 اتصال قطع شد. تلاش مجدد...";
+      stopPresence();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(connect, 2000);
+    };
+  }
+
+  window.login = function () {
+    errorEl.textContent = "";
+    const name = nameInput.value.trim();
+    const pass = passInput.value;
+
+    if (!name) return errorEl.textContent = "نام را وارد کنید.";
+    if (pass !== CHAT_PASSWORD) return errorEl.textContent = "رمز ورود اشتباه است.";
+
+    myName = name;
+    mySessionId = makeId();
+
+    loginScreen.classList.add("hidden");
+    chatScreen.classList.remove("hidden");
+    
+    onlineUsers.clear();
+    onlineUsers.add(myName);
+    renderOnlineUsers();
+    msgInput.focus();
+    
+    connect();
+  };
+
+  window.logout = function () {
+    stopPresence();
+    if (ws) { try { ws.close(); } catch(e) {} ws = null; }
+    onlineUsers.clear();
+    messagesEl.innerHTML = "";
+    myName = "";
+    mySessionId = "";
+    chatScreen.classList.add("hidden");
+    loginScreen.classList.remove("hidden");
+    passInput.value = "";
+  };
+
+  window.sendMsg = function () {
+    const text = msgInput.value.trim();
+    if (!text || !myName) return;
+    
+    send({ type: "message", from: myName, sid: mySessionId, text: text });
+    
+    const div = document.createElement("div");
+    div.className = "msg mine";
+    
+    const nameEl = document.createElement("div");
+    nameEl.className = "sender-name";
+    nameEl.textContent = "شما";
+    
+    const textEl = document.createElement("div");
+    textEl.textContent = text;
+    
+    div.append(nameEl, textEl);
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    
+    msgInput.value = "";
+    msgInput.focus();
+  };
+
+  window.addEventListener("pagehide", () => { if (ws) ws.close(); });
+  
+  passInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); login(); }
+  });
+  nameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); passInput.focus(); }
+  });
+</script>
+</body>
+</html>
